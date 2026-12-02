@@ -28955,10 +28955,8 @@ plusCount:
           return card;
         }
 
-        if (
-          card.promoBalanceVersion ===
-          3
-        ) {
+        // V8.2: never downgrade an already balanced or frozen release.
+        if (card.frozen || card.realPromo || Number(card.promoBalanceVersion) >= 3) {
           return card;
         }
 
@@ -30796,24 +30794,21 @@ const statCap =
      ======================================================= */
 
   function mpPromoRepairCardsV4(
-    rerender = true
+    rerender = true,
+    forceId = null
   ) {
     const cards =
       mpPB4ReadCards();
 
 
-    const repaired =
-      cards.map(
-        card =>
-          mpPB4RepairCard(
-            card
-          )
-      );
-
-
-    mpPB4SaveCards(
-      repaired
-    );
+    // Frozen real releases and completed V4 cards are immutable.
+    // Only the just-generated candidate may be explicitly recalculated.
+    const repaired = cards.map(card => {
+      if (card.frozen || card.realPromo) return card;
+      if (card.id !== forceId && Number(card.promoBalanceVersion) >= 4) return card;
+      return mpPB4RepairCard(card);
+    });
+    if (JSON.stringify(repaired) !== JSON.stringify(cards)) mpPB4SaveCards(repaired);
 
 
     if (
@@ -47882,11 +47877,16 @@ if (previousPlayerRatings) {
           NaN
         );
 
-        const generated =
-          oldGeneratePromo.apply(
-            this,
-            args
-          );
+        // Distinguish a newly generated snapshot from an existing card
+        // returned when regeneration was declined.
+        let priorCards = [];
+        try {
+          const value = JSON.parse(localStorage.getItem("matchpulse_promo_cards_v1") || "[]");
+          if (Array.isArray(value)) priorCards = value;
+        } catch {}
+        const generated = oldGeneratePromo.apply(this, args);
+        const prior = priorCards.find(card => card?.id === generated?.id);
+        if (prior && !args[1] && prior.createdAt === generated.createdAt) return prior;
 
         if (
           !generated?.id ||
@@ -47946,9 +47946,7 @@ if (previousPlayerRatings) {
           );
 
           const rebuilt =
-            window.mpPromoRepairCardsV4(
-              false
-            );
+            window.mpPromoRepairCardsV4(false, generated.id);
 
           corrected =
             rebuilt?.find(
