@@ -47198,14 +47198,9 @@ const computeOVR = list => {
      sempre lo stesso risultato.
      ======================================================= */
 
-  function rebuildV8() {
-    if (rebuilding) {
-      return getCurrentStats();
-    }
-
-    rebuilding = true;
-
-    try {
+  // Pure V8.1 replay, used only to capture the pre-migration card.
+  function legacySnapshot() {
+    {
       const history = ordered(matches());
 
       const player = profile();
@@ -47479,34 +47474,168 @@ const computeOVR = list => {
         }
       });
 
-      currentOVR =
-        finalOvr;
-
-      const saved =
-        writeStats(data);
-
-      if (
-        typeof renderPlayerCardStats ===
-        "function"
-      ) {
-        renderPlayerCardStats();
-      }
-
-      console.log(
-        "MATCHPULSE V8",
-        {
-          ovr: currentOVR,
-          stats: saved,
-          matches: history.length,
-          anchorOvr: state.anchorOvr
-        }
-      );
-
-      return saved;
-
-    } finally {
-      rebuilding = false;
+      return { ovr: finalOvr, stats: data };
     }
+  }
+
+  /* MATCHPULSE V8.2 — SEASONAL POWER CURVE
+     Existing V8 storage key retained for seasonal archive compatibility.
+     Legacy replay is read-only. Migration is captured once, never reapplied. */
+  const SEASONAL_RATES = {
+    ATT: [1,1.07,.65,.85,.65,1],
+    ALA: [1.07,1,.85,1.07,.65,.85],
+    COC: [.85,1,1.07,1.07,.65,.85],
+    CC: [.85,.85,1.07,1.07,1,.85],
+    CDC: [.85,.65,1.07,.85,1.07,1],
+    DC: [.85,.65,.85,.85,1.07,1.07],
+    TERZINO: [1.07,.65,1,1,1.07,.85]
+  };
+  const ROLE_REFERENCE = {
+    ATT: [0,2,-12,-4,-30,-4],
+    ALA: [5,-7,-7,2,-32,-12],
+    COC: [-6,-7,3,1,-29,-14],
+    CC: [-10,-12,2,-3,-10,-9],
+    CDC: [-12,-26,-4,-10,2,-1],
+    DC: [-8,-29,-12,-10,2,0],
+    TERZINO: [2,-25,-6,-5,-1,-6]
+  };
+  const OVR_THRESHOLDS = [[60,0],[65,6.5],[70,14],[75,23],[80,33],[85,44],[90,56],[95,78],[99,105]];
+  const POSITIVE_POINTS = [0,.4,.8,.95,1.1,1.25,1.45,1.65,1.85];
+  const STAT_CURVE = [0,-3.4,-2.7,-2.05,-1.45,-.85,0,.55,.80,.98,1.23];
+  const SPECIALIZATION = [0,1,2,2.8,3.5,4,4.5,6,7.5];
+  const lerpCurve = (values,x) => {
+    x=clamp(x,0,values.length-1);
+    const lo=Math.floor(x), hi=Math.ceil(x);
+    return values[lo]+(values[hi]-values[lo])*(x-lo);
+  };
+  const seasonalPoints = (match,playerRole) => {
+    const score=clamp(weightedRating(match,playerRole),1,10);
+    return score<6 ? .77*(score-6) : lerpCurve(POSITIVE_POINTS,(score-6)*2);
+  };
+  function seasonalOvr(p) {
+    for(let i=1;i<OVR_THRESHOLDS.length;i++){
+      const [r,b]=OVR_THRESHOLDS[i],[l,a]=OVR_THRESHOLDS[i-1];
+      if(p<=b)return clamp(Math.floor(l+(r-l)*(p-a)/(b-a)+1e-8),60,99);
+    }
+    return 99;
+  }
+  function pointsForOvr(o) {
+    for(let i=1;i<OVR_THRESHOLDS.length;i++){
+      const [r,b]=OVR_THRESHOLDS[i],[l,a]=OVR_THRESHOLDS[i-1];
+      if(o<=r)return a+(b-a)*(o-l)/(r-l);
+    }
+    return 105;
+  }
+  // Match identity survives edits, deletion, and chronological sorting.
+  // Very old records without IDs use their creation date + occurrence.
+  function identified(list) {
+    const seen=new Map();
+    return ordered(list).map(match=>{
+      const root=match.id!=null && String(match.id)!=="" ? "id:"+String(match.id)
+        : "legacy:"+String(match.createdAt||match.date||"");
+      const occurrence=seen.get(root)||0;
+      seen.set(root,occurrence+1);
+      const general=clamp(read(match,["rating","voto","valutazione","matchRating"],6),1,10);
+      const out={key:root+"#"+occurrence,date:match.date||"",createdAt:match.createdAt||"",
+        rating:general,role:match.role||match.matchRole||"",
+        goals:Math.max(0,read(match,["goals","goal","gol"],0)),
+        assists:Math.max(0,read(match,["assists","assist"],0))};
+      for(const stat of STATS)out["self"+stat[0].toUpperCase()+stat.slice(1)]=clamp(specific(match,stat,general),1,10);
+      return out;
+    });
+  }
+  function makeReplay(initial) {
+    return {p:0,stats:{...initial},count:0,sumGen:0,
+      sums:Object.fromEntries(STATS.map(s=>[s,0])),
+      recent:Object.fromEntries(STATS.map(s=>[s,[]]))};
+  }
+  function replaySeasonal(list,acc,player,initial) {
+    const permanentRole=role(player.role);
+    for(const match of list){
+      const playingRole=role(match.role||permanentRole);
+      const gen=clamp(match.rating,1,10);
+      acc.p=Math.max(0,acc.p+seasonalPoints(match,permanentRole));
+      const o=seasonalOvr(acc.p);
+      acc.count++;
+      acc.sumGen+=gen;
+      STATS.forEach((stat,j)=>{
+        const vote=clamp(specific(match,stat,gen),1,10);
+        acc.sums[stat]+=vote;
+        const before=acc.stats[stat],recent=acc.recent[stat];
+        let change=lerpCurve(STAT_CURVE,vote);
+        if(vote<=6&&recent.length>=2){
+          const avg=recent.reduce((a,b)=>a+b,0)/recent.length;
+          if(avg>=8)change-=Math.min(.6,(avg-vote)*.15);
+        }
+        if(change>0){
+          change*=SEASONAL_RATES[playingRole][j]*(STYLE_FOCUS[player.playStyle]===stat?1.06:1)
+            *clamp(.95+(gen-7)*.035,.82,1.06);
+          if(stat==="sho"&&vote>6){
+            const [per,cap]=GOAL_BONUS[playingRole];change+=Math.min(cap,per*Math.log2(1+match.goals));
+          }
+          if(stat==="pas"&&vote>6){
+            const [per,cap]=ASSIST_BONUS[playingRole];change+=Math.min(cap,per*Math.log2(1+match.assists));
+          }
+          if(stat==="dri"&&vote>6)change+=Math.min(.10,.025*Math.log2(1+match.assists));
+          const avg=acc.sums[stat]/acc.count, avgGen=acc.sumGen/acc.count;
+          const offset=ROLE_REFERENCE[permanentRole][j];
+          const extra=offset<0?Math.min(8,lerpCurve(SPECIALIZATION,(clamp(avg,6,10)-6)*2)+Math.max(0,avg-avgGen)*2):0;
+          const floor=initial[stat]+Math.min(5,(o-60)*.4);
+          const reference=Math.max(floor,o+offset+extra);
+          change/=(1+Math.pow(Math.max(0,before-78)/8,2))*Math.exp(Math.max(0,before-reference+2)/2.2);
+        }else if(change<0&&gen<6)change*=1.12;
+        acc.stats[stat]=round3(clamp(before+clamp(change,-3.8,1.5),20,99));
+        recent.push(vote);if(recent.length>4)recent.shift();
+      });
+    }
+    return acc;
+  }
+  function ensureSeasonalMigration() {
+    if(state.seasonal?.engine==="8.2"&&Array.isArray(state.seasonal.frozen)&&
+      STATS.every(s=>Number.isFinite(state.seasonal.stats?.[s]))&&Number.isFinite(state.seasonal.points))return;
+    const history=identified(matches()), initial=base();
+    const previous=history.length?legacySnapshot():{ovr:60,stats:initial};
+    const anchorOvr=clamp(Math.round(previous.ovr),60,99);
+    const original=Object.fromEntries(STATS.map(s=>[s,round3(clamp(n(previous.stats[s],initial[s]),20,99))]));
+    const stats=Object.fromEntries(STATS.map(s=>[s,Math.min(original[s],Math.max(initial[s],anchorOvr+7))]));
+    state.seasonal={engine:"8.2",anchorOvr,points:pointsForOvr(anchorOvr),frozen:history,stats,
+      originalStats:original,migratedAt:new Date().toISOString()};
+    state.lastOvr=anchorOvr;
+    saveState(state);
+  }
+  function rebuildV8(){
+    if(rebuilding)return getCurrentStats();
+    rebuilding=true;
+    try{
+      ensureSeasonalMigration();
+      const player=profile(),initial=base(),history=identified(matches()),anchor=state.seasonal;
+      let acc;
+      if(!anchor.frozen.length || !history.length){
+        // Empty season or explicit deletion: return the true role/style base.
+        acc=replaySeasonal(history,makeReplay(initial),player,initial);
+      }else{
+        const frozenKeys=new Set(anchor.frozen.map(m=>m.key));
+        const historic=history.filter(m=>frozenKeys.has(m.key));
+        const future=history.filter(m=>!frozenKeys.has(m.key));
+        // Re-evaluate only the delta from edits/deletions to migrated history.
+        // Unchanged historical matches never earn XP or stats twice.
+        const oldReplay=replaySeasonal(anchor.frozen,makeReplay(initial),player,initial);
+        const actualReplay=replaySeasonal(historic,makeReplay(initial),player,initial);
+        if(!historic.length){
+          acc=replaySeasonal(future,makeReplay(initial),player,initial);
+        }else{
+          actualReplay.p=Math.max(0,anchor.points+actualReplay.p-oldReplay.p);
+          for(const stat of STATS)actualReplay.stats[stat]=round3(clamp(
+            anchor.stats[stat]+actualReplay.stats[stat]-oldReplay.stats[stat],20,99));
+          acc=replaySeasonal(future,actualReplay,player,initial);
+        }
+      }
+      currentOVR=seasonalOvr(acc.p);
+      const saved=writeStats(acc.stats);
+      if(state.lastOvr!==currentOVR){state.lastOvr=currentOVR;saveState(state);}
+      if(typeof renderPlayerCardStats==="function")renderPlayerCardStats();
+      return saved;
+    }finally{rebuilding=false;}
   }
 
   /* =======================================================
@@ -47979,7 +48108,7 @@ if (previousPlayerRatings) {
   window.mpV8Inspect =
     function () {
       return {
-        version: 8,
+        version: 8.2,
 
         ovr: currentOVR,
 
@@ -47994,7 +48123,7 @@ if (previousPlayerRatings) {
       };
     };
 
-  window.MP_CARD_EVOLUTION_V8_READY =
-    true;
+  window.MP_CARD_EVOLUTION_V8_READY = true;
+  window.MP_CARD_EVOLUTION_V82_READY = true;
 
 })();
