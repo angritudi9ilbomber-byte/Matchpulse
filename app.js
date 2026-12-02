@@ -46793,9 +46793,10 @@ if (
     return fallback;
   };
 
+  const legacyBaseProvider = window.mpV7BaseStats;
   const base = () =>
-    typeof window.mpV7BaseStats === "function"
-      ? window.mpV7BaseStats()
+    typeof legacyBaseProvider === "function"
+      ? legacyBaseProvider()
       : {
           pac: 60,
           sho: 60,
@@ -47544,7 +47545,50 @@ const computeOVR = list => {
       sums:Object.fromEntries(STATS.map(s=>[s,0])),
       recent:Object.fromEntries(STATS.map(s=>[s,[]]))};
   }
-  function replaySeasonal(list,acc,player,initial) {
+  // V8.3: all 56 starting cards have 360 points and no stat above 68.
+  const BALANCED_BASES = {
+    ATT:[64,64,60,63,48,61], ALA:[65,61,61,64,51,58],
+    COC:[63,61,63,64,52,57], CC:[60,57,64,62,59,58],
+    CDC:[58,52,62,58,65,65], DC:[64,49,62,55,65,65],
+    TERZINO:[65,53,61,61,64,56]
+  };
+  const BALANCED_STYLES = {
+    Equilibrato:[0,0,0,0,0,0], Finalizzatore:[-1,3,-1,1,-1,-1],
+    Regista:[-1,-1,3,1,-1,-1], Dribblatore:[1,-1,-1,3,-1,-1],
+    Difensore:[0,-1,0,-1,2,0], Motore:[1,-1,0,1,-2,1],
+    Velocista:[3,-1,-1,1,-1,-1], Boa:[-2,1,0,-1,-2,4]
+  };
+  const BALANCED_SLOPES = {
+    ATT:[.65,.85,.50,.78,.42,.65], ALA:[.87,.69,.65,.85,.43,.60],
+    COC:[.65,.64,.85,.82,.43,.62], CC:[.65,.62,.86,.79,.72,.72],
+    CDC:[.65,.42,.80,.65,.87,.82], DC:[.52,.38,.44,.68,.85,.83],
+    TERZINO:[.85,.42,.73,.71,.85,.65]
+  };
+  const normalizedStyle = value => Object.keys(BALANCED_STYLES).find(s =>
+    s.toLowerCase()===String(value||"").trim().toLowerCase())||"Equilibrato";
+  function balancedBase(player=profile()) {
+    const r=role(player.role), style=normalizedStyle(player.playStyle);
+    const values=BALANCED_BASES[r].map((v,j)=>v+BALANCED_STYLES[style][j]);
+    // Redistribute only starting-card excess; this is not a career stat cap.
+    let excess=0;
+    for(let j=0;j<values.length;j++){excess+=Math.max(0,values[j]-68);values[j]=Math.min(68,values[j]);}
+    while(excess>0){const j=values.indexOf(Math.min(...values));values[j]++;excess--;}
+    return Object.fromEntries(STATS.map((s,j)=>[s,values[j]]));
+  }
+  function balancedReference(stat,j,o,acc,player,initial) {
+    const r=role(player.role), style=normalizedStyle(player.playStyle);
+    const avg=acc.count?acc.sums[stat]/acc.count:6;
+    const avgGen=acc.count?acc.sumGen/acc.count:6;
+    const primaries=ROLE_FOCUS[r];
+    const primaryAvg=acc.count?primaries.reduce((sum,s)=>sum+acc.sums[s]/acc.count,0)/primaries.length:6;
+    const primary=primaries.includes(stat);
+    const earned=Math.min(1,acc.count/12);
+    const specialization=earned*Math.min(9,Math.max(0,avg-7)*(primary ? .75 : 1.0)
+      +Math.max(0,avg-avgGen)*2.5+Math.max(0,avg-primaryAvg)*1.25);
+    const slope=BALANCED_SLOPES[r][j]+(STYLE_FOCUS[style]===stat&&!primary ? .05 : 0);
+    return Math.min(99,initial[stat]+Math.max(0,o-60)*slope+specialization);
+  }
+  function replaySeasonal(list,acc,player,initial,balanced=true) {
     const permanentRole=role(player.role);
     for(const match of list){
       const playingRole=role(match.role||permanentRole);
@@ -47563,7 +47607,7 @@ const computeOVR = list => {
           if(avg>=8)change-=Math.min(.6,(avg-vote)*.15);
         }
         if(change>0){
-          change*=SEASONAL_RATES[playingRole][j]*(STYLE_FOCUS[player.playStyle]===stat?1.06:1)
+          change*=SEASONAL_RATES[playingRole][j]*(STYLE_FOCUS[balanced?normalizedStyle(player.playStyle):player.playStyle]===stat?1.06:1)
             *clamp(.95+(gen-7)*.035,.82,1.06);
           if(stat==="sho"&&vote>6){
             const [per,cap]=GOAL_BONUS[playingRole];change+=Math.min(cap,per*Math.log2(1+match.goals));
@@ -47577,7 +47621,12 @@ const computeOVR = list => {
           const extra=offset<0?Math.min(8,lerpCurve(SPECIALIZATION,(clamp(avg,6,10)-6)*2)+Math.max(0,avg-avgGen)*2):0;
           const floor=initial[stat]+Math.min(5,(o-60)*.4);
           const reference=Math.max(floor,o+offset+extra);
-          change/=(1+Math.pow(Math.max(0,before-78)/8,2))*Math.exp(Math.max(0,before-reference+2)/2.2);
+          if(balanced){
+            const target=balancedReference(stat,j,o,acc,player,initial);
+            change/=(1+Math.pow(Math.max(0,before-78)/8,2)+Math.pow(Math.max(0,before-90)/3.2,4))*Math.exp(Math.max(0,before-target+1)/2.2);
+          }else{
+            change/=(1+Math.pow(Math.max(0,before-78)/8,2))*Math.exp(Math.max(0,before-reference+2)/2.2);
+          }
         }else if(change<0&&gen<6)change*=1.12;
         acc.stats[stat]=round3(clamp(before+clamp(change,-3.8,1.5),20,99));
         recent.push(vote);if(recent.length>4)recent.shift();
@@ -47585,7 +47634,7 @@ const computeOVR = list => {
     }
     return acc;
   }
-  function ensureSeasonalMigration() {
+  function ensureSeasonalMigrationV82() {
     if(state.seasonal?.engine==="8.2"&&Array.isArray(state.seasonal.frozen)&&
       STATS.every(s=>Number.isFinite(state.seasonal.stats?.[s]))&&Number.isFinite(state.seasonal.points))return;
     const history=identified(matches()), initial=base();
@@ -47598,33 +47647,72 @@ const computeOVR = list => {
     state.lastOvr=anchorOvr;
     saveState(state);
   }
+  // Replay an existing anchor with the corresponding engine. Historical matches
+  // are not rewarded twice; edits and deletions only contribute their delta.
+  function replayFromAnchor(history,anchor,player,initial,balanced) {
+    if(!anchor.frozen.length || !history.length)
+      return replaySeasonal(history,makeReplay(initial),player,initial,balanced);
+    const keys=new Set(anchor.frozen.map(m=>m.key));
+    const historic=history.filter(m=>keys.has(m.key));
+    const future=history.filter(m=>!keys.has(m.key));
+    if(!historic.length)return replaySeasonal(future,makeReplay(initial),player,initial,balanced);
+    const oldReplay=replaySeasonal(anchor.frozen,makeReplay(initial),player,initial,balanced);
+    const actualReplay=replaySeasonal(historic,makeReplay(initial),player,initial,balanced);
+    actualReplay.p=Math.max(0,anchor.points+actualReplay.p-oldReplay.p);
+    for(const stat of STATS){
+      const identityDelta=balanced&&anchor.base?initial[stat]-anchor.base[stat]:0;
+      actualReplay.stats[stat]=round3(clamp(anchor.stats[stat]+identityDelta+
+        actualReplay.stats[stat]-oldReplay.stats[stat],20,99));
+    }
+    return replaySeasonal(future,actualReplay,player,initial,balanced);
+  }
+  function validAnchor(anchor,version){
+    return anchor?.engine===version&&Array.isArray(anchor.frozen)&&
+      STATS.every(s=>Number.isFinite(anchor.stats?.[s]))&&Number.isFinite(anchor.points);
+  }
+  function migrateBalancedStats(previous,fresh,player,initial){
+    const o=seasonalOvr(previous.p);
+    const early=o<=66?clamp((10-fresh.count)/5,0,1):0;
+    return Object.fromEntries(STATS.map((stat,j)=>{
+      const old=previous.stats[stat];
+      // Early cards mainly reflect starting attributes, not earned growth.
+      // Established careers lose at most five points per excessive attribute.
+      const target=balancedReference(stat,j,o,fresh,player,initial);
+      const reduction=Math.min(5,Math.max(0,old-target-2),Math.max(0,old-initial[stat]));
+      const conservative=old-reduction;
+      const value=conservative*(1-early)+fresh.stats[stat]*early;
+      return [stat,round3(clamp(value,20,99))];
+    }));
+  }
+  function ensureSeasonalMigration(history,player,initial) {
+    if(validAnchor(state.seasonal,"8.3"))return;
+    if(validAnchor(state.seasonal,"8.2")&&state.seasonal.frozen.length&&!history.length){
+      // A temporarily empty load must not overwrite an established migration.
+      return;
+    }
+    ensureSeasonalMigrationV82();
+    const previousAnchor=state.seasonal;
+    const previous=replayFromAnchor(history,previousAnchor,player,base(),false);
+    const fresh=replaySeasonal(history,makeReplay(initial),player,initial,true);
+    const anchorOvr=seasonalOvr(previous.p);
+    const stats=migrateBalancedStats(previous,fresh,player,initial);
+    state.seasonal={
+      engine:"8.3",anchorOvr,points:previous.p,frozen:history,stats,base:{...initial},
+      originalStats:{...previous.stats},previousEngine:previousAnchor.engine,
+      migratedAt:new Date().toISOString()
+    };
+    state.lastOvr=anchorOvr;
+    saveState(state);
+  }
   function rebuildV8(){
     if(rebuilding)return getCurrentStats();
     rebuilding=true;
     try{
-      ensureSeasonalMigration();
-      const player=profile(),initial=base(),history=identified(matches()),anchor=state.seasonal;
-      let acc;
-      if(!anchor.frozen.length || !history.length){
-        // Empty season or explicit deletion: return the true role/style base.
-        acc=replaySeasonal(history,makeReplay(initial),player,initial);
-      }else{
-        const frozenKeys=new Set(anchor.frozen.map(m=>m.key));
-        const historic=history.filter(m=>frozenKeys.has(m.key));
-        const future=history.filter(m=>!frozenKeys.has(m.key));
-        // Re-evaluate only the delta from edits/deletions to migrated history.
-        // Unchanged historical matches never earn XP or stats twice.
-        const oldReplay=replaySeasonal(anchor.frozen,makeReplay(initial),player,initial);
-        const actualReplay=replaySeasonal(historic,makeReplay(initial),player,initial);
-        if(!historic.length){
-          acc=replaySeasonal(future,makeReplay(initial),player,initial);
-        }else{
-          actualReplay.p=Math.max(0,anchor.points+actualReplay.p-oldReplay.p);
-          for(const stat of STATS)actualReplay.stats[stat]=round3(clamp(
-            anchor.stats[stat]+actualReplay.stats[stat]-oldReplay.stats[stat],20,99));
-          acc=replaySeasonal(future,actualReplay,player,initial);
-        }
-      }
+      const player=profile(),initial=balancedBase(player),history=identified(matches());
+      ensureSeasonalMigration(history,player,initial);
+      const anchor=state.seasonal;
+      const balanced=validAnchor(anchor,"8.3");
+      const acc=replayFromAnchor(history,anchor,player,balanced?initial:base(),balanced);
       currentOVR=seasonalOvr(acc.p);
       const saved=writeStats(acc.stats);
       if(state.lastOvr!==currentOVR){state.lastOvr=currentOVR;saveState(state);}
@@ -48074,6 +48162,13 @@ if (previousPlayerRatings) {
      Nessuna attesa di 900ms.
      ======================================================= */
 
+  // Keep the V7 provider captured above for an accurate one-time legacy replay;
+  // other modules (including future Promo generation) now see the V8.3 base.
+  window.mpV7BaseStats = () => balancedBase(profile());
+  window.mpFinalBaseStats = window.mpV7BaseStats;
+  mpFinalBaseStats = window.mpV7BaseStats;
+  resetCardStats = rebuildV8;
+  window.resetCardStats = rebuildV8;
   rebuildV8();
 
   if (typeof render === "function") {
@@ -48106,7 +48201,7 @@ if (previousPlayerRatings) {
   window.mpV8Inspect =
     function () {
       return {
-        version: 8.2,
+        version: 8.3,
 
         ovr: currentOVR,
 
@@ -48123,5 +48218,6 @@ if (previousPlayerRatings) {
 
   window.MP_CARD_EVOLUTION_V8_READY = true;
   window.MP_CARD_EVOLUTION_V82_READY = true;
+  window.MP_CARD_EVOLUTION_V83_READY = true;
 
 })();
