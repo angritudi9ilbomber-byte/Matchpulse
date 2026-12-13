@@ -97,7 +97,7 @@ body {
   gap: 8px; color: #aaadd0; font-size: 11px; font-weight: 800;
   border-block: 1px solid var(--m1-line); padding: 11px 0; margin-bottom: 17px;
 }
-.mp-m1-tabs { display: grid; grid-template-columns: repeat(3,1fr); gap: 7px; margin-bottom: 15px; }
+.mp-m1-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 5px; margin-bottom: 15px; }
 .mp-m1-tabs button {
   background: rgba(22, 26, 48, .95); border: 1px solid var(--m1-line);
   border-radius: 12px; padding: 12px 6px; color: #b6b6d0;
@@ -246,3 +246,8 @@ body {
 .mp-founder-odds{display:grid;gap:12px;padding:12px;border:1px solid #69537b;border-radius:12px;background:#171226;min-width:0}
 .mp-founder-odds h3,.mp-founder-odds p{margin:0}.mp-founder-odds p{font-size:12px;color:#d5c6e8;line-height:1.45}
 .mp-founder-odds-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.mp-founder-odds button:disabled{opacity:.5;cursor:not-allowed}
+
+/* Archive: fit four tabs and let manual progress controls wrap on small iPhones. */
+.mp-m1-tabs button { min-width: 0; padding: 12px 3px; font-size: clamp(10px,2.9vw,12px); }
+.mp-m1-challenge-foot { flex-wrap: wrap; }
+.mp-m1-challenges-list select[aria-label="Settimana conclusa"] { display:block; width:100%; margin-top:7px; padding:12px; border-radius:12px; color:inherit; background:#171b32; border:1px solid var(--m1-line); }

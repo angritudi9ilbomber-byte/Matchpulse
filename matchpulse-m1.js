@@ -7,7 +7,7 @@
   "use strict";
   if (window.MP_M1_READY) return;
 
-  const CLIENT_VERSION = "M1.0";
+  const CLIENT_VERSION = "M1.1-archive";
   const NAV = document.querySelector(".bottom-nav");
   const MAIN = document.querySelector("#app");
   const AUTH_TABLES = {
@@ -26,7 +26,8 @@
   const store = {
     tab: "weekly", ready: false, busy: false, loading: false,
     error: "", userId: null, lastLoad: 0, catalogue: [], bonusPacks: [],
-    events: [], locks: [], manual: [], claims: [], ledger: []
+    events: [], locks: [], manual: [], claims: [], ledger: [],
+    archiveWeek:null, archiveRows:[], archiveBusy:false, archiveError:"", archiveRequest:0
   };
 
   function html(value) {
@@ -153,6 +154,7 @@ if (publishError) throw publishError;
       store.loading = false;
       if (route === "challenges") renderChallengesUI();
       if (route === "home") refreshHomeWallet();
+      refreshArchive();
     }
   }
   function roleLock(ctx) {
@@ -309,11 +311,92 @@ if (publishError) throw publishError;
       </article>`;
     }).join("");
   }
+  // Archive is deliberately server-authoritative: historical progress,
+  // role lock, goal version and claim eligibility come from the same RPC.
+  function archiveWeeks(ctx) {
+    const out=[];
+    const d=new Date(ctx.seasonStart+"T12:00:00Z");
+    d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7));
+    const first=d.toISOString().slice(0,10);
+    for(let w=isoPlusDays(ctx.week,-7);w>=first;w=isoPlusDays(w,-7))out.push(w);
+    return out;
+  }
+  function weekLabel(w){
+    const fmt=new Intl.DateTimeFormat("it-IT",{day:"2-digit",month:"short",year:"numeric",timeZone:"UTC"});
+    return fmt.format(new Date(w+"T12:00:00Z"))+" – "+fmt.format(new Date(isoPlusDays(w,6)+"T12:00:00Z"));
+  }
+  async function loadArchive(week){
+    const ctx=timeContext();
+    if(store.busy||!archiveWeeks(ctx).includes(week))return;
+    const req=++store.archiveRequest;
+    store.archiveWeek=week;store.archiveBusy=true;store.archiveError="";store.archiveRows=[];
+    if(route==="challenges"&&store.tab==="archive")renderChallengesUI();
+    try{
+      // Always merge late registrations before asking the server for historical progress.
+      const userId=await identity();store.userId=userId;
+      await syncExistingMatches(userId);
+      const {data,error}=await client().rpc("mp_m1_archive_week",{p_week:week});
+      if(error)throw error;
+      if(req!==store.archiveRequest)return;
+      if(!Array.isArray(data))throw Error("Risposta archivio non valida.");
+      store.archiveRows=data;
+    }catch(e){
+      if(req!==store.archiveRequest)return;
+      store.archiveError=["PGRST202","42883"].includes(e?.code)?"Archivio non ancora abilitato sul server. Nessun premio è stato modificato.":(e?.message||"Archivio non disponibile.");
+    }finally{
+      if(req===store.archiveRequest){
+        store.archiveBusy=false;
+        if(route==="challenges"&&store.tab==="archive")renderChallengesUI();
+      }
+    }
+  }
+  function refreshArchive(){
+    if(route!=="challenges"||store.tab!=="archive"||!store.ready||store.loading||store.busy||store.archiveBusy)return;
+    const weeks=archiveWeeks(timeContext());
+    if(weeks.length)void loadArchive(weeks.includes(store.archiveWeek)?store.archiveWeek:weeks[0]);
+  }
+  window.mpM1ArchiveWeek=week=>{if(!store.busy)void loadArchive(week);};
+  function archiveMarkup(ctx){
+    const weeks=archiveWeeks(ctx);
+    if(!weeks.length)return '<div class="mp-m1-empty">Non ci sono ancora settimane concluse in questa stagione.</div>';
+    const week=weeks.includes(store.archiveWeek)?store.archiveWeek:weeks[0];
+    const validId=id=>typeof id==="string"&&id.length>0&&id.length<=200;
+    const cards=(store.archiveWeek===week?store.archiveRows:[]).map((ch,index)=>{
+      const reached=ch.eligible===true, done=ch.claimed===true;
+      const ratio=Math.max(0,Math.min(100,Number(ch.percent)||0));
+      return '<article class="mp-m1-challenge '+(done?'is-claimed':'')+'">'+
+        '<div class="mp-m1-challenge-head"><div><small>'+html(ch.scope==="role"?"DI RUOLO":"SETTIMANALE")+'</small><strong>'+html(ch.title)+'</strong><p>'+html(ch.description)+'</p></div><div class="mp-m1-prizes">'+(ch.details_verified===true?rewardDisplay(ch):'<span class="mp-m1-count">Premio storico da verificare</span>')+'</div></div>'+
+        '<div class="mp-m1-progress-line"><span style="width:'+ratio+'%"></span></div>'+
+        '<div class="mp-m1-challenge-foot"><span class="mp-m1-count">'+html(ch.progress_label||"")+'</span>'+
+        (ch.manual_editable===true?'<div class="mp-m1-stepper"><button type="button" aria-label="Rimuovi una azione" '+(store.busy||store.archiveBusy||Number(ch.manual_progress)<=0?'disabled':'')+' onclick="mpM1ArchiveAdjust('+index+',-1)">−</button><button type="button" aria-label="Aggiungi una azione" '+(store.busy||store.archiveBusy||Number(ch.manual_progress)>=Number(ch.target)?'disabled':'')+' onclick="mpM1ArchiveAdjust('+index+',1)">+</button></div>':'')+
+        '<button class="mp-m1-redeem" type="button" '+(store.busy||store.archiveBusy||done||!reached||!validId(ch.id)?'disabled':'')+' onclick="mpM1ArchiveClaim('+index+')">'+(done?'Riscattato ✓':reached?'Riscatta':ch.details_verified!==true?'Da verificare':'Non completato')+'</button></div></article>';
+    }).join("");
+    return '<div class="mp-m1-hint">Gli obiettivi seguono la data della partita. Puoi riscattare i premi delle settimane concluse della stagione corrente.</div>'+
+      '<label>Settimana conclusa <select aria-label="Settimana conclusa" onchange="mpM1ArchiveWeek(this.value)" '+(store.busy?'disabled':'')+'>'+weeks.map(w=>'<option value="'+w+'" '+(week===w?'selected':'')+'>'+html(weekLabel(w))+'</option>').join("")+'</select></label>'+
+      (store.archiveBusy?'<div class="mp-m1-loading">Caricamento archivio…</div>':store.archiveError?'<div class="mp-m1-error">'+html(store.archiveError)+' <button type="button" onclick="mpM1ArchiveWeek(\''+week+'\')">Riprova</button></div>':cards||'<div class="mp-m1-empty">Nessun obiettivo storico disponibile per questa settimana.</div>');
+  }
+  window.mpM1ArchiveAdjust=(index,delta)=>{
+    const row=store.archiveRows[index],week=store.archiveWeek;
+    if(store.busy||store.loading||store.archiveBusy||!row||row.claimed||!row.manual_editable||![-1,1].includes(delta)||!archiveWeeks(timeContext()).includes(week))return;
+    void perform(async()=>{
+      const {error}=await client().rpc("mp_m1_adjust_archived",{p_challenge_id:row.id,p_week:week,p_delta:delta});
+      if(error)throw error;
+    }).then(()=>{if(route==="challenges"&&store.tab==="archive")void loadArchive(week);});
+  };
+  window.mpM1ArchiveClaim=index=>{
+    const row=store.archiveRows[index],week=store.archiveWeek;
+    if(store.busy||store.loading||store.archiveBusy||!row||row.claimed||!row.eligible||!archiveWeeks(timeContext()).includes(week))return;
+    void perform(async()=>{
+      const {data,error}=await client().rpc("mp_m1_claim_archived",{p_challenge_id:row.id,p_week:week});
+      if(error)throw error;
+      if(typeof toast==="function")toast("Premio storico riscattato"+(data?.tokens?": "+data.tokens+" token":""));
+    }).then(()=>loadArchive(week));
+  };
   function renderChallengesUI() {
     if (!MAIN) return;
     const ctx = timeContext();
     const tabs = [
-      ["weekly", "Settimanali"], ["role", "Di ruolo"], ["milestone", "Traguardi"]
+      ["weekly", "Settimanali"], ["role", "Di ruolo"], ["milestone", "Traguardi"], ["archive", "Archivio"]
     ];
     MAIN.innerHTML = `<section class="mp-m1-page mp-m1-challenges-page">
       <div class="mp-m1-heading"><div><p class="mp-m1-kicker">MATCHPULSE / OBIETTIVI</p>
@@ -321,14 +404,14 @@ if (publishError) throw publishError;
        <div class="mp-m1-token"><small>SALDO STAGIONALE</small><strong>✦ ${store.ready ? wallet(ctx) : "—"}</strong></div></div>
       <div class="mp-m1-overview">
        <span>STAGIONE ${ctx.season.replace("-","/")}</span>
-       <span>${store.tab === "milestone" ? "Nessuna scadenza nella stagione" : "Reset settimanale: lunedì 00:00 · Roma"}</span>
+       <span>${store.tab === "milestone" ? "Nessuna scadenza nella stagione" : store.tab === "archive" ? "Settimane concluse" : "Reset settimanale: lunedì 00:00 · Roma"}</span>
       </div>
       <div id="mpM1FounderSlot"></div>
       <div class="mp-m1-tabs" role="tablist">${tabs.map(([id,label]) =>
         `<button type="button" role="tab" aria-selected="${store.tab === id}" class="${store.tab === id ? "active" : ""}" onclick="mpM1Tab('${id}')">${label}</button>`).join("")}</div>
       ${store.error ? `<div class="mp-m1-error"><strong>Configurazione sfide necessaria</strong><p>${html(store.error)}</p><button type="button" onclick="mpM1Retry()">Riprova</button></div>` : ""}
       ${store.loading && !store.ready ? '<div class="mp-m1-loading">Caricamento delle sfide…</div>' : ""}
-      ${store.ready ? wonPackList()+`<div class="mp-m1-challenges-list">${challengeCards(store.tab,ctx)}</div>` : ""}
+      ${store.ready ? wonPackList()+`<div class="mp-m1-challenges-list">${store.tab==="archive"?archiveMarkup(ctx):challengeCards(store.tab,ctx)}</div>` : ""}
       ${store.ready && store.tab === "role" ? `<div class="mp-m1-hint">Ruolo di questa settimana: <strong>${html(ROLE_LABELS[roleLock(ctx)])}</strong>. Rimane bloccato fino al prossimo lunedì per evitare riscatti multipli.</div>` : ""}
       ${store.ready && store.tab === "milestone" ? '<div class="mp-m1-hint">Le azioni speciali si registrano con i pulsanti + e −. I traguardi si riscattano una sola volta per stagione.</div>' : ""}
         </section>`;
@@ -358,9 +441,10 @@ if (publishError) throw publishError;
     }
   }
   window.mpM1Tab = id => {
-    if (!["weekly", "role", "milestone"].includes(id)) return;
+    if (!["weekly", "role", "milestone", "archive"].includes(id)) return;
     store.tab = id;
     renderChallengesUI();
+    if(id==="archive"){if(store.ready)refreshArchive();else void load(true);}
   };
   window.mpM1Adjust = (id, delta) => perform(async () => {
     if (!store.catalogue.some(ch => ch.id === id && ch.metric === "manual")) return;
@@ -396,7 +480,7 @@ if (publishError) throw publishError;
   window.mpM1Retry = () => load(true);
   function renderChallenges() {
     renderChallengesUI();
-    void load(false);
+    void load(false).then(refreshArchive);
   }
   function renderMatchesHub() {
     const all = typeof getMatches === "function" ? getMatches() : [];

@@ -99,7 +99,7 @@
   async function loadScripts() {
     for (const url of [
       'app.js?v=20261202-v8.3',
-      'matchpulse-m1.js?v=20261127-founder8',
+      'matchpulse-m1.js?v=20261214-archive',
       'matchpulse-m2.js?v=20261127-founder6',
       'matchpulse-m3.js?v=20261127-m7-career',
       'matchpulse-premium-r1.js?v=20261127-m7-career',
